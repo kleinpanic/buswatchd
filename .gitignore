@@ -6,3 +6,5 @@ __pycache__/
 *.rej
 .venv/
 venv/
+.ruff_cache/
+.pytest_cache/

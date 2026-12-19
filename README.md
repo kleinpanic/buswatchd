@@ -1,5 +1,7 @@
 # buswatchd
 
+[![CI](https://github.com/kleinpanic/buswatchd/actions/workflows/ci.yml/badge.svg)](https://github.com/kleinpanic/buswatchd/actions/workflows/ci.yml)
+
 A small udev-based hotplug notifier for Linux. It watches the `usb` and `drm`
 subsystems and sends desktop notifications when you plug something in, pull
 something out, or connect a display.
@@ -82,6 +84,12 @@ State lives next to the config by default, so `--config /somewhere/else.json`
 keeps its `trusted.json` and `blocked.json` in `/somewhere`. Override with
 `--state-dir` or the `state_dir` key.
 
+The state files are written atomically and private to you (mode `0600`); a
+state directory the daemon has to create is made `0700`. If either file cannot
+be parsed at startup it is renamed to `<name>.corrupt-<unix time>` and the
+daemon starts with an empty list, so a damaged block list is kept for you to
+recover by hand rather than overwritten by the next decision.
+
 ## Upgrading
 
 Because defaults live in the daemon, **a config written by an older release
@@ -110,6 +118,9 @@ Blocking a USB device does two separate things:
 
 1. **Records** the device identity (`vid:pid:serial`) in `blocked.json`, so it
    is recognized and re-blocked on every future plug-in. This always works.
+   Re-blocking happens on every add, even with `usb.notify_add` off and even
+   when the device is re-plugged inside the dedupe window; those settings only
+   decide what is shown.
 2. **Deauthorizes** it by writing `0` to `/sys/bus/usb/devices/*/authorized`.
    This needs privileges a user service does not have by default.
 
@@ -150,6 +161,10 @@ your own system before relying on it.
 - **Remove events are matched against an add-time cache.** udev `remove` events
   usually lack `ID_*` properties, so metadata captured on `add` is what makes a
   remove notification readable. That cache is a bounded LRU.
+- **Device strings are never parsed as options.** Vendor and model names come
+  from the device itself, so they are passed to `notify-send`/`dunstify` after
+  `--`. Nothing is run through a shell except the `pkexec`/`sudo` fallback,
+  which quotes the sysfs path.
 - **udev filters are mandatory.** If installing the subsystem filters fails the
   daemon exits rather than running unfiltered and handling every event on the
   system.
@@ -167,8 +182,10 @@ your own system before relying on it.
 config/config.json          default config
 src/buswatchd.py            the daemon
 systemd/buswatchd.service   user unit
-tests/                      unittest suite, standard library only
+tests/                      unittest suite (needs pyudev, no hardware)
 Makefile                    install / uninstall / test / check
+ruff.toml                   lint rules used by CI
+.github/                    CI workflow and Dependabot config
 ```
 
 ## Tests
@@ -177,11 +194,18 @@ Makefile                    install / uninstall / test / check
 make test
 ```
 
-Or directly: `python3 -m unittest discover -s tests -t tests`. The suite covers
-the state store, dedupe, the bounded cache, DRM diffing, config layering and
-drift detection, state-dir resolution, menu selection, block-enforcement
-reporting, dependency preflighting, and the off-thread prompt behaviour. No
-test needs real hardware or a notification daemon.
+Or directly: `python3 -m unittest discover -s tests -t tests` (pytest runs the
+same suite). The tests import the daemon, so `pyudev` must be installed, but no
+test needs real hardware, udev events or a notification daemon. The suite
+covers the state store (including file permissions and corrupt-file handling),
+dedupe, the bounded cache, DRM diffing, config layering and drift detection,
+state-dir resolution, menu selection, block enforcement (including that a known
+blocked device is re-deauthorized regardless of notification settings),
+notification argument handling, dependency preflighting, and the off-thread
+prompt behaviour.
+
+CI runs `ruff check .` and the suite on Python 3.9 and 3.12 for every push to
+`main` and every pull request. To lint locally: `ruff check .`.
 
 Two of them guard invariants rather than behaviour: that `requirements.txt` and
 the version constant in the daemon agree, and that the shipped example config

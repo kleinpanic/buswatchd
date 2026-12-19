@@ -107,7 +107,9 @@ def make_daemon(state_dir, cfg=None, notifier=None, prompts=None, children=None)
     return daemon
 
 
-def usb_event(action="add", ident=None, name="Test Device", sys_path="/sys/x", device_path="/devices/x", sys_name="1-1"):
+def usb_event(
+    action="add", ident=None, name="Test Device", sys_path="/sys/x", device_path="/devices/x", sys_name="1-1"
+):
     return buswatchd.UsbEvent(
         action=action,
         ident=ident,

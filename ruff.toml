@@ -1,0 +1,6 @@
+# Lint rules for CI. The daemon supports Python 3.9+, so pyupgrade targets 3.9.
+target-version = "py39"
+line-length = 120
+
+[lint]
+select = ["E", "F", "W", "B", "UP"]
