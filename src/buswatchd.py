@@ -55,12 +55,13 @@ import shlex
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable
 
 # Package name for pyudev per distro family. Keyed by the ID / ID_LIKE fields of
 # /etc/os-release, so the hint matches the machine instead of guessing.
@@ -107,10 +108,10 @@ def install_hints() -> list:
 try:
     import pyudev
 except ImportError as _e:  # pragma: no cover - depends on the host environment
+    hints = "\n  ".join(install_hints())
     raise SystemExit(
-        "buswatchd: missing required dependency 'pyudev' (%s).\nInstall it with:\n  %s"
-        % (_e, "\n  ".join(install_hints()))
-    )
+        f"buswatchd: missing required dependency 'pyudev' ({_e}).\nInstall it with:\n  {hints}"
+    ) from None
 
 
 LOG = logging.getLogger("buswatchd")
@@ -130,7 +131,7 @@ MIN_PYUDEV = (0, 24)
 # document: keys added by a later release apply on upgrade without the existing
 # config needing to be touched. A None default means "unset, work it out at
 # runtime" and is never written into a config file.
-DEFAULTS: Dict[str, Any] = {
+DEFAULTS: dict[str, Any] = {
     "notify_timeout_ms": 30000,
     "interactive": True,
     "menu_preference": "auto",
@@ -162,7 +163,7 @@ class UsbIdentity:
 @dataclass(frozen=True)
 class UsbEvent:
     action: str  # add/remove
-    ident: Optional[UsbIdentity]
+    ident: UsbIdentity | None
     display_name: str
     sys_path: str
     device_path: str
@@ -171,7 +172,7 @@ class UsbEvent:
 
 @dataclass(frozen=True)
 class DrmEvent:
-    changes: Dict[str, Tuple[str, str]]  # connector -> (old, new)
+    changes: dict[str, tuple[str, str]]  # connector -> (old, new)
 
 
 @dataclass(frozen=True)
@@ -211,9 +212,9 @@ class ChildProcs:
         self,
         cmd: list[str],
         *,
-        input_bytes: Optional[bytes] = None,
+        input_bytes: bytes | None = None,
         capture_stdout: bool = False,
-    ) -> Optional[str]:
+    ) -> str | None:
         """
         Run cmd to completion. Returns stdout (text) when capture_stdout is set,
         "" on success otherwise, and None if the child could not be run.
@@ -262,7 +263,7 @@ class ChildProcs:
             _terminate(p)
 
 
-def _terminate(p: "subprocess.Popen") -> None:
+def _terminate(p: subprocess.Popen) -> None:
     try:
         if p.poll() is None:
             p.terminate()
@@ -279,7 +280,7 @@ class PromptWorker:
     """
 
     def __init__(self, maxsize: int = PROMPT_QUEUE_MAX) -> None:
-        self._q: "queue.Queue[Callable[[], None]]" = queue.Queue(maxsize=maxsize)
+        self._q: queue.Queue[Callable[[], None]] = queue.Queue(maxsize=maxsize)
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._worker, name="prompt", daemon=True)
 
@@ -324,31 +325,52 @@ class StateStore:
         self.trusted = self._load_map(self.trusted_path)
         self.blocked = self._load_map(self.blocked_path)
 
-    def _load_map(self, p: Path) -> Dict[str, Dict[str, Any]]:
+    def _load_map(self, p: Path) -> dict[str, dict[str, Any]]:
+        if not p.exists():
+            return {}
         try:
-            if p.exists():
-                with p.open("r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        return data
+            with p.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+            problem = f"expected a JSON object, got {type(data).__name__}"
         except Exception as e:
-            LOG.warning("Failed reading %s: %s", p, e)
+            problem = str(e)
+        # The next trust/block decision rewrites this file from memory, which
+        # would silently replace an unreadable block list with an empty one.
+        # Move it aside so the old entries can still be recovered by hand.
+        aside = p.with_name(f"{p.name}.corrupt-{int(time.time())}")
+        try:
+            p.replace(aside)
+            LOG.error("Unreadable state file %s (%s); moved it to %s", p, problem, aside)
+        except OSError as e:
+            LOG.error("Unreadable state file %s (%s); could not move it aside: %s", p, problem, e)
         return {}
 
-    def _save_map(self, p: Path, data: Dict[str, Dict[str, Any]]) -> None:
-        tmp = p.with_suffix(".json.tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, sort_keys=True)
-        tmp.replace(p)
+    def _save_map(self, p: Path, data: dict[str, dict[str, Any]]) -> None:
+        # mkstemp gives a fresh 0600 file: the trust/block lists are not
+        # world-readable, and a predictable temp name in the state directory
+        # cannot be pre-created or symlinked to redirect the write.
+        fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+            os.replace(tmp_name, p)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
-    def mark_trusted(self, ident: UsbIdentity, meta: Dict[str, Any]) -> None:
+    def mark_trusted(self, ident: UsbIdentity, meta: dict[str, Any]) -> None:
         with self._lock:
             self.trusted[ident.key] = {"ts": int(time.time()), **meta}
             self.blocked.pop(ident.key, None)
             self._save_map(self.trusted_path, self.trusted)
             self._save_map(self.blocked_path, self.blocked)
 
-    def mark_blocked(self, ident: UsbIdentity, meta: Dict[str, Any]) -> None:
+    def mark_blocked(self, ident: UsbIdentity, meta: dict[str, Any]) -> None:
         with self._lock:
             self.blocked[ident.key] = {"ts": int(time.time()), **meta}
             self.trusted.pop(ident.key, None)
@@ -374,6 +396,10 @@ class NotificationBackend:
 
     notify-send supports actions via -A/--action and prints the selected action
     NAME to stdout; dunstify uses -A name,label with -b to block.
+
+    Summary and body carry strings a USB device reports about itself (vendor,
+    model), so they always follow "--": a device named "-v" or "--urgency=..."
+    must be shown as text, not parsed as an option.
     """
 
     def __init__(self, timeout_ms: int, children: ChildProcs) -> None:
@@ -397,7 +423,7 @@ class NotificationBackend:
     def notify(self, summary: str, body: str) -> None:
         if self.kind == "notify-send":
             self.children.run(
-                ["notify-send", "-a", "buswatchd", "-t", str(self.timeout_ms), summary, body]
+                ["notify-send", "-a", "buswatchd", "-t", str(self.timeout_ms), "--", summary, body]
             )
         elif self.kind == "dunstify":
             self.children.run(
@@ -409,6 +435,7 @@ class NotificationBackend:
                     str(self.timeout_ms),
                     "-c",
                     "device",
+                    "--",
                     summary,
                     body,
                 ]
@@ -416,7 +443,7 @@ class NotificationBackend:
         else:
             LOG.error("No notification tool found (need notify-send or dunstify in PATH)")
 
-    def prompt_actions(self, summary: str, body: str, actions: list[tuple[str, str]]) -> Optional[str]:
+    def prompt_actions(self, summary: str, body: str, actions: list[tuple[str, str]]) -> str | None:
         """
         Show an actionable notification and return the chosen action key, or None.
         actions: list of (key, label)
@@ -428,12 +455,12 @@ class NotificationBackend:
             cmd = ["notify-send", "-a", "buswatchd", "-t", str(self.timeout_ms)]
             for key, label in actions:
                 cmd += ["-A", f"{key}={label}"]
-            cmd += [summary, body]
+            cmd += ["--", summary, body]
         elif self.kind == "dunstify":
             cmd = ["dunstify", "-a", "buswatchd", "-t", str(self.timeout_ms), "-c", "device"]
             for key, label in actions:
                 cmd += ["-A", f"{key},{label}"]
-            cmd += ["-b", summary, body]
+            cmd += ["-b", "--", summary, body]
         else:
             LOG.error("No notification tool found (need notify-send or dunstify in PATH)")
             return None
@@ -455,14 +482,14 @@ class Notifier:
 
     def __init__(self, timeout_ms: int, children: ChildProcs) -> None:
         self.backend = NotificationBackend(timeout_ms=timeout_ms, children=children)
-        self._q: "queue.Queue[Tuple[str, str]]" = queue.Queue()
+        self._q: queue.Queue[tuple[str, str]] = queue.Queue()
         self._t = threading.Thread(target=self._worker, name="notifier", daemon=True)
         self._t.start()
 
     def notify(self, summary: str, body: str) -> None:
         self._q.put((summary, body))
 
-    def prompt_actions(self, summary: str, body: str, actions: list[tuple[str, str]]) -> Optional[str]:
+    def prompt_actions(self, summary: str, body: str, actions: list[tuple[str, str]]) -> str | None:
         return self.backend.prompt_actions(summary, body, actions)
 
     def _worker(self) -> None:
@@ -489,23 +516,23 @@ class MenuChooser:
     def _is_wayland(self) -> bool:
         return bool(os.environ.get("WAYLAND_DISPLAY"))
 
-    def build_cmd(self, prompt: str) -> Optional[list[str]]:
+    def build_cmd(self, prompt: str) -> list[str] | None:
         pref = self.preference
         is_wayland = self._is_wayland()
 
-        def rofi_cmd() -> Optional[list[str]]:
+        def rofi_cmd() -> list[str] | None:
             if is_wayland and self._have("rofi-wayland"):
                 return ["rofi-wayland", "-dmenu", "-p", prompt]
             if self._have("rofi"):
                 return ["rofi", "-dmenu", "-p", prompt]
             return None
 
-        def wofi_cmd() -> Optional[list[str]]:
+        def wofi_cmd() -> list[str] | None:
             if self._have("wofi"):
                 return ["wofi", "--dmenu", "-p", prompt]
             return None
 
-        def dmenu_cmd() -> Optional[list[str]]:
+        def dmenu_cmd() -> list[str] | None:
             if self._have("dmenu"):
                 return ["dmenu", "-p", prompt]
             return None
@@ -527,7 +554,7 @@ class MenuChooser:
                 return cmd
         return dmenu_cmd()
 
-    def run(self, prompt: str, options: list[str]) -> Optional[str]:
+    def run(self, prompt: str, options: list[str]) -> str | None:
         cmd = self.build_cmd(prompt)
         if not cmd:
             LOG.warning("No menu program found (need rofi, wofi or dmenu in PATH)")
@@ -545,10 +572,10 @@ class MenuChooser:
 class BusWatchd:
     def __init__(
         self,
-        cfg: Dict[str, Any],
+        cfg: dict[str, Any],
         state_dir: Path,
-        children: Optional[ChildProcs] = None,
-        prompts: Optional[PromptWorker] = None,
+        children: ChildProcs | None = None,
+        prompts: PromptWorker | None = None,
     ) -> None:
         self.cfg = merge_config(DEFAULTS, cfg)
         self.children = children if children is not None else ChildProcs()
@@ -560,7 +587,7 @@ class BusWatchd:
 
         # USB debounce: suppress repeats within this window
         self._usb_dedupe_ms = int(self.cfg["usb"]["dedupe_window_ms"])
-        self._recent_usb: Dict[str, float] = {}  # key -> last monotonic time
+        self._recent_usb: dict[str, float] = {}  # key -> last monotonic time
 
         # How hard to try when actually deauthorizing a blocked device.
         self._block_enforcement = str(self.cfg["usb"]["block_enforcement"]).lower()
@@ -579,7 +606,7 @@ class BusWatchd:
         # Cache for remove events (which may not have usable properties).
         # Keyed by sys_path/device_path/sys_name -> stored event info from "add".
         # Bounded LRU: a long-lived daemon must not accumulate an entry per plug.
-        self._usb_cache: "OrderedDict[str, Tuple[Optional[UsbIdentity], str]]" = OrderedDict()
+        self._usb_cache: OrderedDict[str, tuple[UsbIdentity | None, str]] = OrderedDict()
 
     def start(self) -> None:
         self.prompts.start()
@@ -594,7 +621,7 @@ class BusWatchd:
         self.prompts.stop()
         self.children.close()
 
-    def _cache_put(self, key: str, value: Tuple[Optional[UsbIdentity], str]) -> None:
+    def _cache_put(self, key: str, value: tuple[UsbIdentity | None, str]) -> None:
         if not key:
             return
         self._usb_cache[key] = value
@@ -607,7 +634,12 @@ class BusWatchd:
         for key in (ev.sys_path, ev.device_path, ev.sys_name):
             self._cache_put(key, value)
 
-    def _lookup_usb_cache(self, sys_path: str, device_path: str, sys_name: str) -> Tuple[Optional[UsbIdentity], Optional[str]]:
+    def _lookup_usb_cache(
+        self,
+        sys_path: str,
+        device_path: str,
+        sys_name: str,
+    ) -> tuple[UsbIdentity | None, str | None]:
         for k in (sys_path, device_path, sys_name):
             if k and k in self._usb_cache:
                 ident, name = self._usb_cache[k]
@@ -615,7 +647,14 @@ class BusWatchd:
                 return ident, name
         return None, None
 
-    def _usb_event_key(self, action: str, ident: Optional[UsbIdentity], sys_path: str, device_path: str, sys_name: str) -> str:
+    def _usb_event_key(
+        self,
+        action: str,
+        ident: UsbIdentity | None,
+        sys_path: str,
+        device_path: str,
+        sys_name: str,
+    ) -> str:
         # Prefer stable device identity; else fall back to sysfs paths/names.
         if ident is not None:
             return f"{action}:ident:{ident.key}"
@@ -624,7 +663,14 @@ class BusWatchd:
                 return f"{action}:path:{k}"
         return f"{action}:unknown"
 
-    def _usb_should_suppress(self, action: str, ident: Optional[UsbIdentity], sys_path: str, device_path: str, sys_name: str) -> bool:
+    def _usb_should_suppress(
+        self,
+        action: str,
+        ident: UsbIdentity | None,
+        sys_path: str,
+        device_path: str,
+        sys_name: str,
+    ) -> bool:
         window_s = max(0.0, self._usb_dedupe_ms / 1000.0)
         if window_s <= 0:
             return False
@@ -644,9 +690,9 @@ class BusWatchd:
 
         return False
 
-    def _read_drm_status(self) -> Dict[str, str]:
+    def _read_drm_status(self) -> dict[str, str]:
         base = Path("/sys/class/drm")
-        out: Dict[str, str] = {}
+        out: dict[str, str] = {}
         if not base.exists():
             return out
         try:
@@ -669,9 +715,9 @@ class BusWatchd:
             LOG.debug("DRM status scan failed: %s", e)
         return out
 
-    def _diff_drm(self) -> Optional[DrmEvent]:
+    def _diff_drm(self) -> DrmEvent | None:
         new = self._read_drm_status()
-        changes: Dict[str, Tuple[str, str]] = {}
+        changes: dict[str, tuple[str, str]] = {}
 
         for k, v in new.items():
             old = self._drm_status.get(k)
@@ -687,7 +733,7 @@ class BusWatchd:
         self._drm_status = new
         return DrmEvent(changes=changes) if changes else None
 
-    def _usb_identity(self, dev: "pyudev.Device") -> Optional[UsbIdentity]:
+    def _usb_identity(self, dev: pyudev.Device) -> UsbIdentity | None:
         vid = dev.properties.get("ID_VENDOR_ID")
         pid = dev.properties.get("ID_MODEL_ID")
 
@@ -714,7 +760,7 @@ class BusWatchd:
         serial_s = str(serial).strip() or "noserial"
         return UsbIdentity(vid=vid_s, pid=pid_s, serial=serial_s)
 
-    def _usb_name(self, dev: "pyudev.Device") -> str:
+    def _usb_name(self, dev: pyudev.Device) -> str:
         vendor = dev.properties.get("ID_VENDOR_FROM_DATABASE") or dev.properties.get("ID_VENDOR") or ""
         product = dev.properties.get("ID_MODEL_FROM_DATABASE") or dev.properties.get("ID_MODEL") or ""
         name = f"{vendor} {product}".strip()
@@ -767,28 +813,36 @@ class BusWatchd:
             pass
         return EnforceResult(False, f"recorded only ({self._block_enforcement} did not take effect)")
 
-    def _privileged_helper(self) -> Optional[list[str]]:
+    def _privileged_helper(self) -> list[str] | None:
         if self._block_enforcement == "pkexec" and shutil.which("pkexec"):
             return ["pkexec"]
         if self._block_enforcement == "sudo" and shutil.which("sudo"):
             return ["sudo", "-n"]
         return None
 
-    def _apply_block(self, ident: UsbIdentity, ev_name: str, sys_path: str, meta: Dict[str, Any]) -> None:
+    def _apply_block(self, ident: UsbIdentity, ev_name: str, sys_path: str, meta: dict[str, Any]) -> None:
         self.state.mark_blocked(ident, meta)
         result = self._enforce_block(sys_path)
         summary = "USB blocked" if result.ok else "USB block recorded (not enforced)"
         self.notifier.notify(summary, f"{ev_name}\n{ident.key}\n{result.detail}")
 
-    def _run_options_menu(self, prompt: str) -> Optional[str]:
+    def _run_options_menu(self, prompt: str) -> str | None:
         return self.menu.run(prompt, ["Trust", "Block", "Ignore"])
 
     def _handle_usb_add(self, ev: UsbEvent) -> None:
-        if not self.cfg["usb"]["notify_add"]:
-            return
-
         # Cache early so remove event can still show something.
         self._cache_usb(ev)
+
+        # A known blocked device is deauthorized on every add before anything
+        # else. usb.notify_add and the debounce only decide what is *shown*; if
+        # they ran first, turning notifications off or re-plugging the device
+        # inside the dedupe window would let it through.
+        result = None
+        if ev.ident is not None and self.state.is_blocked(ev.ident):
+            result = self._enforce_block(ev.sys_path)
+
+        if not self.cfg["usb"]["notify_add"]:
+            return
 
         # Debounce duplicates
         if self._usb_should_suppress(ev.action, ev.ident, ev.sys_path, ev.device_path, ev.sys_name):
@@ -802,8 +856,7 @@ class BusWatchd:
         meta = {"name": ev.display_name, "sys_path": ev.sys_path}
 
         # Auto-apply known state first.
-        if self.state.is_blocked(ident):
-            result = self._enforce_block(ev.sys_path)
+        if result is not None:
             summary = "USB blocked" if result.ok else "USB block recorded (not enforced)"
             self.notifier.notify(
                 f"{summary}: {ev.display_name}",
@@ -834,7 +887,7 @@ class BusWatchd:
         self,
         ev: UsbEvent,
         ident: UsbIdentity,
-        meta: Dict[str, Any],
+        meta: dict[str, Any],
         summary: str,
         body: str,
     ) -> None:
@@ -907,7 +960,7 @@ class BusWatchd:
             else:
                 self.notifier.notify(f"Display change: {connector}", f"{old} -> {new}")
 
-    def _make_usb_event(self, dev: "pyudev.Device", action: str) -> UsbEvent:
+    def _make_usb_event(self, dev: pyudev.Device, action: str) -> UsbEvent:
         sys_path = str(getattr(dev, "sys_path", "") or "")
         device_path = str(getattr(dev, "device_path", "") or "")
         sys_name = str(getattr(dev, "sys_name", "") or "")
@@ -929,7 +982,7 @@ class BusWatchd:
             sys_name=sys_name,
         )
 
-    def handle_device_event(self, dev: "pyudev.Device") -> None:
+    def handle_device_event(self, dev: pyudev.Device) -> None:
         action = str(getattr(dev, "action", None) or dev.properties.get("ACTION") or "").strip()
         subsystem = str(getattr(dev, "subsystem", None) or "").strip()
 
@@ -953,7 +1006,7 @@ class BusWatchd:
             return
 
 
-def load_config(path: Path) -> Dict[str, Any]:
+def load_config(path: Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as f:
         data = json.load(f)
     if not isinstance(data, dict):
@@ -961,7 +1014,7 @@ def load_config(path: Path) -> Dict[str, Any]:
     return data
 
 
-def resolve_state_dir(cfg: Dict[str, Any], cfg_path: Path, cli_state_dir: Optional[str]) -> Path:
+def resolve_state_dir(cfg: dict[str, Any], cfg_path: Path, cli_state_dir: str | None) -> Path:
     """
     --state-dir wins, then config "state_dir", then the config file's directory.
 
@@ -976,7 +1029,7 @@ def resolve_state_dir(cfg: Dict[str, Any], cfg_path: Path, cli_state_dir: Option
     return cfg_path.parent
 
 
-def merge_config(defaults: Dict[str, Any], user: Dict[str, Any]) -> Dict[str, Any]:
+def merge_config(defaults: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
     """Overlay a user config onto the defaults, recursing into nested sections."""
     out = dict(defaults)
     for k, v in (user or {}).items():
@@ -987,7 +1040,7 @@ def merge_config(defaults: Dict[str, Any], user: Dict[str, Any]) -> Dict[str, An
     return out
 
 
-def unknown_keys(user: Dict[str, Any], defaults: Dict[str, Any] = None, prefix: str = "") -> list:
+def unknown_keys(user: dict[str, Any], defaults: dict[str, Any] = None, prefix: str = "") -> list:
     """Keys present in the config that the daemon does not understand.
 
     Catches both typos and keys left behind by an older release.
@@ -1003,7 +1056,7 @@ def unknown_keys(user: Dict[str, Any], defaults: Dict[str, Any] = None, prefix: 
     return sorted(found)
 
 
-def missing_keys(user: Dict[str, Any], defaults: Dict[str, Any] = None, prefix: str = "") -> list:
+def missing_keys(user: dict[str, Any], defaults: dict[str, Any] = None, prefix: str = "") -> list:
     """Settings this release understands that the config file does not mention."""
     defaults = DEFAULTS if defaults is None else defaults
     found = []
@@ -1019,7 +1072,7 @@ def missing_keys(user: Dict[str, Any], defaults: Dict[str, Any] = None, prefix: 
     return sorted(found)
 
 
-def fill_missing(user: Dict[str, Any], defaults: Dict[str, Any] = None) -> Dict[str, Any]:
+def fill_missing(user: dict[str, Any], defaults: dict[str, Any] = None) -> dict[str, Any]:
     """Add absent settings at their default, leaving every existing value alone."""
     defaults = DEFAULTS if defaults is None else defaults
     out = dict(user or {})
@@ -1032,7 +1085,7 @@ def fill_missing(user: Dict[str, Any], defaults: Dict[str, Any] = None) -> Dict[
     return out
 
 
-def pyudev_version() -> Tuple[Tuple[int, ...], str]:
+def pyudev_version() -> tuple[tuple[int, ...], str]:
     raw = str(getattr(pyudev, "__version__", "0"))
     parts = []
     for chunk in raw.split(".")[:2]:
@@ -1194,7 +1247,8 @@ def main() -> int:
     cfg = merge_config(DEFAULTS, raw)
 
     state_dir = resolve_state_dir(cfg, cfg_path, args.state_dir)
-    state_dir.mkdir(parents=True, exist_ok=True)
+    # Private by default: the directory holds the USB trust and block lists.
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     LOG.info("State directory: %s", state_dir)
 
     daemon = BusWatchd(cfg, state_dir)

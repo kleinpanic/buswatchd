@@ -47,8 +47,12 @@ class TestUsbCacheBounds(unittest.TestCase):
 
     def test_remove_event_borrows_name_from_add(self):
         ident = identity()
-        self.daemon._cache_usb(usb_event(ident=ident, name="Yubikey", sys_path="/sys/y", device_path="", sys_name="2-1"))
-        self.daemon._handle_usb_remove(usb_event(action="remove", name="USB device", sys_path="/sys/y", device_path="", sys_name="2-1"))
+        self.daemon._cache_usb(
+            usb_event(ident=ident, name="Yubikey", sys_path="/sys/y", device_path="", sys_name="2-1")
+        )
+        self.daemon._handle_usb_remove(
+            usb_event(action="remove", name="USB device", sys_path="/sys/y", device_path="", sys_name="2-1")
+        )
         summaries = self.daemon.test_notifier.summaries()
         self.assertEqual(summaries, ["USB remove: Yubikey"])
 

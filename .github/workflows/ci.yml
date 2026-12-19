@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff
+      - run: ruff check .
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.9 is the oldest version the README promises. actions/setup-python has
+        # no 3.9 build for the current ubuntu-latest image, so uv provides Python.
+        python-version: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Dependency preflight
+        run: >-
+          uv run --no-project --python ${{ matrix.python-version }}
+          --with-requirements requirements.txt
+          python src/buswatchd.py --check-deps
+      - name: Tests (no hardware, no notification daemon)
+        run: >-
+          uv run --no-project --python ${{ matrix.python-version }}
+          --with-requirements requirements.txt --with pytest
+          python -m pytest -q tests
