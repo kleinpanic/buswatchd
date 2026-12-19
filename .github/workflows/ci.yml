@@ -24,15 +24,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.9 is the oldest version the README promises; 3.12 is Ubuntu 24.04's.
-        python-version: ["3.9", "3.12"]
+        # 3.9 is the oldest version the README promises. actions/setup-python has
+        # no 3.9 build for the current ubuntu-latest image, so uv provides Python.
+        python-version: ["3.9", "3.13"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-      - run: pip install -r requirements.txt pytest
+      - uses: astral-sh/setup-uv@v6
       - name: Dependency preflight
-        run: python src/buswatchd.py --check-deps
+        run: >-
+          uv run --no-project --python ${{ matrix.python-version }}
+          --with-requirements requirements.txt
+          python src/buswatchd.py --check-deps
       - name: Tests (no hardware, no notification daemon)
-        run: python -m pytest -q tests
+        run: >-
+          uv run --no-project --python ${{ matrix.python-version }}
+          --with-requirements requirements.txt --with pytest
+          python -m pytest -q tests

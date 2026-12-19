@@ -204,7 +204,7 @@ blocked device is re-deauthorized regardless of notification settings),
 notification argument handling, dependency preflighting, and the off-thread
 prompt behaviour.
 
-CI runs `ruff check .` and the suite on Python 3.9 and 3.12 for every push to
+CI runs `ruff check .` and the suite on Python 3.9 and 3.13 for every push to
 `main` and every pull request. To lint locally: `ruff check .`.
 
 Two of them guard invariants rather than behaviour: that `requirements.txt` and
