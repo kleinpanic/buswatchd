@@ -1,2 +1,2 @@
 # Runtime dependency. The tests import the daemon, so they need it too (no hardware).
-pyudev>=0.24
+pyudev>=0.24.5
